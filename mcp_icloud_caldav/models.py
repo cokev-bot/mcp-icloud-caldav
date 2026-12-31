@@ -315,44 +315,6 @@ def _to_timestamp(value) -> float:
     return float("inf")
 
 
-class Reminder:
-    """An iCloud reminder (VTODO), as exposed over CalDAV."""
-
-    def __init__(
-        self,
-        title: str,
-        identifier: str,
-        calendar_name: str | None = None,
-        due=None,
-        completed: bool = False,
-        notes: str | None = None,
-    ):
-        self.title = title
-        self.identifier = identifier
-        self.calendar_name = calendar_name
-        self.due = due
-        self.completed = completed
-        self.notes = notes
-
-    def __str__(self) -> str:
-        lines = [
-            f"Reminder: {self.title}",
-            f" - Identifier: {self.identifier}",
-            f" - Status: {'completed' if self.completed else 'open'}",
-        ]
-        optional = [
-            ("List", self.calendar_name),
-            ("Due", _local(self.due) if self.due else None),
-            ("Notes", self.notes),
-        ]
-        lines += [f" - {label}: {value}" for label, value in optional if value]
-        return "\n".join(lines) + "\n"
-
-    def sort_key(self) -> tuple:
-        """Open reminders first, then by due time (no due date last)."""
-        return (self.completed, _to_timestamp(self.due))
-
-
 class CreateEventRequest(BaseModel):
     title: str
     start_time: datetime

@@ -103,26 +103,6 @@ class CalendarManager:
 
         return Event.from_caldav_event(caldav_event)
 
-    def list_reminders(self, calendar_name: str | None = None, include_completed: bool = False):
-        """List reminders (VTODO) from CalDAV-visible reminder lists."""
-        logger.info("Listing reminders")
-        return self.caldav_manager.list_reminders(calendar_name, include_completed)
-
-    def create_reminder(self, title: str, calendar_name: str | None = None, due=None, notes: str | None = None):
-        """Create a reminder."""
-        logger.info("Creating reminder")
-        return self.caldav_manager.create_reminder(title, calendar_name, due, notes)
-
-    def complete_reminder(self, reminder_id: str):
-        """Mark a reminder completed."""
-        logger.info(f"Completing reminder: {reminder_id}")
-        return self.caldav_manager.complete_reminder(reminder_id)
-
-    def delete_reminder(self, reminder_id: str) -> bool:
-        """Delete a reminder by UID."""
-        logger.info(f"Deleting reminder: {reminder_id}")
-        return self.caldav_manager.delete_reminder(reminder_id)
-
     def list_calendar_names(self) -> list[str]:
         """List all available calendar names
 

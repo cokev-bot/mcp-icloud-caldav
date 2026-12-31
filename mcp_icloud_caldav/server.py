@@ -258,106 +258,6 @@ async def delete_event(event_id: str) -> str:
         return f"Error deleting event: {e!s}"
 
 
-async def list_reminders(calendar_name: str | None = None, include_completed: bool = False) -> str:
-    """List iCloud reminders (VTODO items) from reminder lists visible over CalDAV.
-
-    Only lists in the older CalDAV format are reachable; lists in the modern
-    iOS format sync via CloudKit and never appear here.
-
-    Args:
-        calendar_name: Optional reminder list name to filter by.
-        include_completed: Whether to include completed reminders (default: open only).
-    """
-    try:
-        logger.info(f"List reminders request: calendar={calendar_name}, include_completed={include_completed}")
-        manager = get_calendar_manager()
-        reminders = manager.list_reminders(calendar_name, include_completed)
-
-        if not reminders:
-            return (
-                "No reminders found"
-                + (f" in list '{calendar_name}'" if calendar_name else "")
-                + ". Note: only CalDAV-visible reminder lists are searched; "
-                "lists in the modern iOS format sync via CloudKit and are not reachable here."
-            )
-
-        logger.info(f"Successfully found {len(reminders)} reminders")
-        return "\n".join(str(r) for r in reminders)
-
-    except ValueError as e:
-        error_msg = str(e)
-        if "Failed to connect" in error_msg or "CalDAV connection failed" in error_msg:
-            return error_msg
-        return f"Configuration error: {error_msg}"
-    except Exception as e:
-        logger.error(f"Unexpected error in list_reminders: {e}")
-        return f"Error listing reminders: {e!s}"
-
-
-async def create_reminder(
-    title: str,
-    calendar_name: str | None = None,
-    due: datetime | None = None,
-    notes: str | None = None,
-) -> str:
-    """Create a new iCloud reminder.
-
-    Before using this tool, make sure to:
-    1. Confirm with the user what the reminder should say
-    2. Note that only CalDAV-visible reminder lists are reachable
-
-    Args:
-        title: Reminder text.
-        calendar_name: Optional reminder list name; defaults to the first writable list.
-        due: Optional due date/time in ISO8601 format.
-        notes: Optional notes.
-    """
-    try:
-        manager = get_calendar_manager()
-        reminder = manager.create_reminder(title, calendar_name, due, notes)
-        return f"Successfully created reminder: {reminder.title} (ID: {reminder.identifier})"
-    except Exception as e:
-        return f"Error creating reminder: {e!s}"
-
-
-async def complete_reminder(reminder_id: str) -> str:
-    """Mark a reminder completed.
-
-    Before using this tool, make sure to:
-    1. Confirm with the user which reminder they mean (list reminders first)
-
-    Args:
-        reminder_id: Unique identifier of the reminder (from list_reminders).
-    """
-    try:
-        manager = get_calendar_manager()
-        reminder = manager.complete_reminder(reminder_id)
-        return f"Successfully completed reminder: {reminder.title}"
-    except Exception as e:
-        return f"Error completing reminder: {e!s}"
-
-
-async def delete_reminder(reminder_id: str) -> str:
-    """Delete an iCloud reminder by its identifier.
-
-    Before using this tool, make sure to:
-    1. Confirm with the user that they want to delete the reminder
-    2. Verify it exists by listing reminders first
-    3. Note that this action cannot be undone
-
-    Args:
-        reminder_id: Unique identifier of the reminder (from list_reminders).
-    """
-    try:
-        manager = get_calendar_manager()
-        success = manager.delete_reminder(reminder_id)
-        if success:
-            return f"Successfully deleted reminder with ID: {reminder_id}"
-        return f"Failed to delete reminder with ID: {reminder_id}"
-    except Exception as e:
-        return f"Error deleting reminder: {e!s}"
-
-
 async def debug_calendar_connection() -> str:
     """Debug calendar connection and provide detailed diagnostic information.
 
@@ -426,7 +326,7 @@ async def debug_calendar_connection() -> str:
         return f"✗ Debug failed: {e!s}\n\nThis indicates a serious configuration or connectivity issue."
 
 
-READ_TOOLS = (list_calendars, list_events, debug_calendar_connection, list_reminders)
+READ_TOOLS = (list_calendars, list_events, debug_calendar_connection)
 WRITE_TOOLS = (create_event, update_event, delete_event)
 
 
@@ -444,9 +344,6 @@ def create_server(read_only: bool = False) -> MCPServer:
         server.add_tool(create_event, annotations=ToolAnnotations(destructive_hint=False, open_world_hint=True))
         server.add_tool(update_event, annotations=ToolAnnotations(destructive_hint=True, open_world_hint=True))
         server.add_tool(delete_event, annotations=ToolAnnotations(destructive_hint=True, open_world_hint=True))
-        server.add_tool(create_reminder, annotations=ToolAnnotations(destructive_hint=False, open_world_hint=True))
-        server.add_tool(complete_reminder, annotations=ToolAnnotations(destructive_hint=False, open_world_hint=True))
-        server.add_tool(delete_reminder, annotations=ToolAnnotations(destructive_hint=True, open_world_hint=True))
 
     return server
 
