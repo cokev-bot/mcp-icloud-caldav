@@ -11,6 +11,7 @@ from .config import get_config
 from .models import (
     CreateEventRequest,
     Event,
+    Reminder,
     UpdateEventRequest,
 )
 
@@ -61,6 +62,7 @@ class CalDAVManager:
         # The server process lives as long as the MCP session, so this avoids rescanning calendars.
         self._index: dict[str, tuple[str, str]] = {}
         self._calendars: list[Calendar] | None = None
+        self._reminder_calendars_cache: list[Calendar] | None = None
         self._connect()
 
     def _connect(self):
@@ -146,56 +148,71 @@ class CalDAVManager:
         if new_event.calendar_name and not calendar:
             raise ValueError(f"Calendar '{new_event.calendar_name}' not found")
 
-        # Use default calendar if none specified
-        if not calendar:
-            calendars = self._get_all_calendars()
-            if not calendars:
+        # Build a fresh vCalendar per attempt: a failed add_event may mutate it.
+        def build_vcal():
+            vcal = vobject.iCalendar()
+            vevent = vcal.add('vevent')
+
+            # vobject's default UID contains spaces and the hostname; use a UUID like Apple clients do
+            vevent.add('uid').value = str(uuid.uuid4()).upper()
+            vevent.add('summary').value = new_event.title
+            start, end = event_dates(new_event.start_time, new_event.end_time, new_event.all_day)
+            vevent.add('dtstart').value = start
+            vevent.add('dtend').value = end
+
+            if new_event.notes:
+                vevent.add('description').value = new_event.notes
+
+            if new_event.location:
+                vevent.add('location').value = new_event.location
+
+            if new_event.url:
+                vevent.add('url').value = new_event.url
+
+            # Add alarms
+            if new_event.alarms_minutes_offsets:
+                for minutes in new_event.alarms_minutes_offsets:
+                    valarm = vevent.add('valarm')
+                    valarm.add('action').value = 'DISPLAY'
+                    valarm.add('description').value = new_event.title
+                    valarm.add('trigger').value = timedelta(minutes=-minutes)
+
+            # Add recurrence rule
+            if new_event.recurrence_rule:
+                rrule_str = self._recurrence_rule_to_ical(new_event.recurrence_rule)
+                vevent.add('rrule').value = rrule_str
+
+            return vcal
+
+        # With no calendar named, try each calendar in turn. Accounts like
+        # iCloud mix in shared/subscribed read-only calendars whose PUT is
+        # refused (403) without creating anything, so fall through to the
+        # next candidate instead of failing on the first one.
+        if calendar:
+            candidates = [calendar]
+        else:
+            candidates = self._get_all_calendars()
+            if not candidates:
                 raise ValueError("No calendars available")
-            calendar = calendars[0]  # Use first available calendar
 
-        # Create vCalendar event
-        vcal = vobject.iCalendar()
-        vevent = vcal.add('vevent')
+        last_error = None
+        for candidate in candidates:
+            try:
+                event = candidate.add_event(build_vcal())
+                logger.info(f"Successfully created event: {event.id}")
+                return Event.from_caldav_event(event)
+            except Exception as e:
+                last_error = e
+                if calendar:
+                    logger.error(f"Failed to create event: {e}")
+                    raise
+                logger.warning(
+                    f"Creating event on '{candidate.get_display_name()}' failed "
+                    f"({type(e).__name__}); trying next calendar"
+                )
 
-        # Set basic properties
-        # vobject's default UID contains spaces and the hostname; use a UUID like Apple clients do
-        vevent.add('uid').value = str(uuid.uuid4()).upper()
-        vevent.add('summary').value = new_event.title
-        start, end = event_dates(new_event.start_time, new_event.end_time, new_event.all_day)
-        vevent.add('dtstart').value = start
-        vevent.add('dtend').value = end
-
-        if new_event.notes:
-            vevent.add('description').value = new_event.notes
-
-        if new_event.location:
-            vevent.add('location').value = new_event.location
-
-        if new_event.url:
-            vevent.add('url').value = new_event.url
-
-        # Add alarms
-        if new_event.alarms_minutes_offsets:
-            for minutes in new_event.alarms_minutes_offsets:
-                valarm = vevent.add('valarm')
-                valarm.add('action').value = 'DISPLAY'
-                valarm.add('description').value = new_event.title
-                valarm.add('trigger').value = timedelta(minutes=-minutes)
-
-        # Add recurrence rule
-        if new_event.recurrence_rule:
-            rrule_str = self._recurrence_rule_to_ical(new_event.recurrence_rule)
-            vevent.add('rrule').value = rrule_str
-
-        try:
-            # Save event to calendar
-            event = calendar.add_event(vcal)
-            logger.info(f"Successfully created event: {event.id}")
-            return Event.from_caldav_event(event)
-
-        except Exception as e:
-            logger.error(f"Failed to create event: {e}")
-            raise
+        logger.error(f"Failed to create event on any calendar: {last_error}")
+        raise last_error
 
     def update_event(self, event_id: str, request: UpdateEventRequest) -> Event:
         """Update an existing event."""
@@ -411,6 +428,235 @@ class CalDAVManager:
     def _forget(self, event) -> None:
         if getattr(event, "id", None):
             self._index.pop(event.id, None)
+
+    # --- Reminders (VTODO) -------------------------------------------------
+    # iCloud serves reminders over the same CalDAV account as VTODO components
+    # in their own collections, but rejects REPORT-based todo searches, so
+    # reminders are enumerated by listing collection members and GETting them.
+
+    def _member_urls(self, calendar: Calendar) -> list[str]:
+        """URLs of a collection's members (PROPFIND depth-1, no body fetch)."""
+        urls = []
+        for child in calendar.children():
+            url = child[0] if isinstance(child, tuple) else child
+            urls.append(str(url))
+        return urls
+
+    def _load_member(self, url: str) -> CalendarObjectResource | None:
+        try:
+            obj = CalendarObjectResource(client=self.client, url=url)
+            obj.load()
+            return obj
+        except Exception as e:
+            logger.debug(f"Failed to load member {url}: {e}")
+            return None
+
+    def _reminder_calendars(self) -> list[Calendar]:
+        """Collections holding VTODOs, detected by probing the first members.
+
+        iCloud does not expose supported-calendar-component-set usefully here,
+        and a collection is homogeneous in practice, so loading up to three
+        members per collection is enough to classify it. Cached per process.
+        """
+        if self._reminder_calendars_cache is not None:
+            return self._reminder_calendars_cache
+        found = []
+        for calendar in self._get_all_calendars():
+            for url in self._member_urls(calendar)[:3]:
+                obj = self._load_member(url)
+                if obj is not None and isinstance(obj.data, str) and "BEGIN:VTODO" in obj.data:
+                    found.append(calendar)
+                    break
+        self._reminder_calendars_cache = found
+        return found
+
+    @staticmethod
+    def _parse_reminder(obj, calendar: Calendar) -> Reminder | None:
+        data = obj.data
+        if not isinstance(data, str) or "BEGIN:VTODO" not in data:
+            return None
+        try:
+            vcal = vobject.readOne(data)
+            todo = vcal.vtodo
+        except Exception as e:
+            logger.error(f"Failed to parse reminder {getattr(obj, 'url', '?')}: {e}")
+            return None
+        contents = todo.contents
+        title = todo.summary.value if "summary" in contents else "(untitled)"
+        due = None
+        if "due" in contents:
+            due = todo.due.value
+        elif "dtstart" in contents:
+            due = todo.dtstart.value
+        status = str(todo.status.value).upper() if "status" in contents else ""
+        completed = status == "COMPLETED" or "completed" in contents
+        notes = todo.description.value if "description" in contents else None
+        identifier = todo.uid.value if "uid" in contents else getattr(obj, "id", None)
+        return Reminder(
+            title=title,
+            identifier=identifier,
+            calendar_name=calendar.get_display_name(),
+            due=due,
+            completed=completed,
+            notes=notes,
+        )
+
+    def list_reminders(
+        self, calendar_name: str | None = None, include_completed: bool = False
+    ) -> list[Reminder]:
+        """List reminders. Only CalDAV-visible (VTODO) collections are scanned;
+        lists in the modern iOS format sync via CloudKit and never appear here."""
+        if calendar_name:
+            calendar = self._find_calendar_by_name(calendar_name)
+            if not calendar:
+                raise ValueError(f"Calendar '{calendar_name}' not found")
+            calendars = [calendar]
+        else:
+            calendars = self._reminder_calendars()
+
+        reminders = []
+        for cal in calendars:
+            for url in self._member_urls(cal):
+                obj = self._load_member(url)
+                if obj is None:
+                    continue
+                reminder = self._parse_reminder(obj, cal)
+                if reminder is None:
+                    continue
+                self._remember(obj, cal)
+                if reminder.completed and not include_completed:
+                    continue
+                reminders.append(reminder)
+        reminders.sort(key=lambda r: r.sort_key())
+        return reminders
+
+    def create_reminder(
+        self,
+        title: str,
+        calendar_name: str | None = None,
+        due: datetime | date | None = None,
+        notes: str | None = None,
+    ) -> Reminder:
+        """Create a reminder in a VTODO collection (first writable one by default)."""
+        if calendar_name:
+            calendar = self._find_calendar_by_name(calendar_name)
+            if not calendar:
+                raise ValueError(f"Calendar '{calendar_name}' not found")
+            candidates = [calendar]
+        else:
+            candidates = self._reminder_calendars()
+            if not candidates:
+                raise ValueError(
+                    "No reminder (VTODO) calendar found on this account. "
+                    "Lists in the modern iOS format sync via CloudKit and are "
+                    "not reachable over CalDAV."
+                )
+
+        def build_vcal(uid: str):
+            vcal = vobject.iCalendar()
+            vtodo = vcal.add("vtodo")
+            vtodo.add("uid").value = uid
+            vtodo.add("summary").value = title
+            vtodo.add("dtstamp").value = to_ical_datetime(datetime.now(tz.UTC))
+            vtodo.add("status").value = "NEEDS-ACTION"
+            if due is not None:
+                vtodo.add("due").value = (
+                    to_ical_datetime(due) if isinstance(due, datetime) else due
+                )
+            if notes:
+                vtodo.add("description").value = notes
+            return vcal
+
+        last_error = None
+        for candidate in candidates:
+            uid = str(uuid.uuid4()).upper()
+            try:
+                created = candidate.add_event(build_vcal(uid))
+                self._remember(created, candidate)
+                logger.info(f"Successfully created reminder: {uid}")
+                return Reminder(
+                    title=title,
+                    identifier=uid,
+                    calendar_name=candidate.get_display_name(),
+                    due=due,
+                    completed=False,
+                    notes=notes,
+                )
+            except Exception as e:
+                last_error = e
+                if calendar_name:
+                    logger.error(f"Failed to create reminder: {e}")
+                    raise
+                logger.warning(
+                    f"Creating reminder on '{candidate.get_display_name()}' failed "
+                    f"({type(e).__name__}); trying next list"
+                )
+        logger.error(f"Failed to create reminder on any list: {last_error}")
+        raise last_error
+
+    def _find_reminder(self, reminder_id: str):
+        """Locate a reminder by UID: index first, then scan VTODO collections."""
+        decoded = unquote(reminder_id)
+        calendars = self._get_all_calendars()
+        by_url = {str(c.url): c for c in calendars}
+
+        cached = self._index.get(decoded)
+        if cached and cached[0] in by_url:
+            obj = self._load_member(cached[1])
+            if obj is not None:
+                reminder = self._parse_reminder(obj, by_url[cached[0]])
+                if reminder is not None and reminder.identifier == decoded:
+                    return obj, by_url[cached[0]], reminder
+
+        for cal in self._reminder_calendars():
+            for url in self._member_urls(cal):
+                obj = self._load_member(url)
+                if obj is None:
+                    continue
+                reminder = self._parse_reminder(obj, cal)
+                if reminder is None:
+                    continue
+                self._remember(obj, cal)
+                if reminder.identifier == decoded:
+                    return obj, cal, reminder
+        return None
+
+    def complete_reminder(self, reminder_id: str) -> Reminder:
+        """Mark a reminder completed (STATUS:COMPLETED, PERCENT-COMPLETE:100)."""
+        located = self._find_reminder(reminder_id)
+        if not located:
+            raise ValueError(f"Reminder with ID '{reminder_id}' not found")
+        obj, calendar, reminder = located
+
+        vcal = vobject.readOne(obj.data)
+        todo = vcal.vtodo
+        set_text(todo, "status", "COMPLETED")
+        if "percent-complete" in todo.contents:
+            todo.percent_complete.value = "100"
+        else:
+            todo.add("percent-complete").value = "100"
+        now = to_ical_datetime(datetime.now(tz.UTC))
+        if "completed" in todo.contents:
+            todo.completed.value = now
+        else:
+            todo.add("completed").value = now
+
+        saved = calendar.add_event(vcal)
+        self._remember(saved, calendar)
+        logger.info(f"Completed reminder: {reminder_id}")
+        reminder.completed = True
+        return reminder
+
+    def delete_reminder(self, reminder_id: str) -> bool:
+        """Delete a reminder by UID."""
+        located = self._find_reminder(reminder_id)
+        if not located:
+            raise ValueError(f"Reminder with ID '{reminder_id}' not found")
+        obj, _, _ = located
+        obj.delete()
+        self._forget(obj)
+        logger.info(f"Deleted reminder: {reminder_id}")
+        return True
 
     def list_calendar_names(self) -> list[str]:
         """List all available calendar names."""
